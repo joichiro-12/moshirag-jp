@@ -1,17 +1,13 @@
-"""QA データセットの質問から、1 ターンの会話（ユーザの質問 1 つ → モシの応答）を LLM で作る。
+"""シナリオ（s01）から、1 ターンの会話（ユーザの質問 1 つ → モシの応答）を LLM で作る。
 
 MoshiRAG 論文（arXiv:2604.12928）の single-turn subset に合わせた工程。論文は、QA データセットの質問を
-そのままユーザの発話にし、参照（reference LLM）とモシの応答（Moshi LLM）を LLM で作った（§4.1.2・付録 A）。
+ユーザの発話にし、参照（reference LLM）とモシの応答（Moshi LLM）を LLM で作った（§4.1.2・付録 A）。
+ここでは s02 と同じく、日本語 Wikipedia の記事から s01 が作ったシナリオを入力にして、ユーザの質問も 01 で作る。
 複数ターンの会話（s02）は挨拶や前置きから始まることがあるが、この工程の会話は挨拶なしで質問から始まる。
 
-s02 と同じ 02-1（lead）・02-2（参照チャンク）・03（body）・04（相づち）のプロンプトを使い、出力も s02 と同じ形
-（<stem>.json と <stem>.txt）にするので、s03 以降はそのまま使える。
-
-入力（--input_file、1 行 1 問の jsonl）:
-    {"id": "...", "question": "日本で二番目に大きな湖は？",
-     "answers": ["霞ヶ浦"],            # 任意。--answer_hint のときだけ 02-2 に渡す
-     "source": "...",                  # 任意。出所の名前（記録用）
-     "wiki_id": "...", "title": "..."} # 任意。--wiki_dir があれば記事を 02-2 に渡す
+1 会話の工程は s02 の 1 往復目と同じで、話し始めのパターンを「質問」に固定する:
+    01 ユーザの質問 → 02 検索の要否（--need judge のときだけ）→ 02-1 lead → 02-2 参照チャンク → 03 body → 04 相づち
+プロンプトも出力の形（<stem>.json と <stem>.txt）も s02 と同じなので、s03 以降はそのまま使える。
 
 検索の要否（--need）:
     always  すべて検索する（既定。論文の single-turn subset は、どの会話にも参照がある）
@@ -19,8 +15,9 @@ s02 と同じ 02-1（lead）・02-2（参照チャンク）・03（body）・04�
 
 Usage:
     python moshirag_data/text_dialogue/s02s_single_turn.py \\
-        --input_file <質問の jsonl> --output_dir <出力先> --model "$NAME" \\
-        --llm_base_url "http://localhost:${PORT}/v1" --num_samples 1000 --resume
+        --input_file <s01 のシナリオの jsonl> --wiki_dir <ja_wiki の *.jsonl.gz のディレクトリ> \\
+        --output_dir <出力先> --model "$NAME" --llm_base_url "http://localhost:${PORT}/v1" \\
+        --num_samples 1000 --resume
 """
 
 from __future__ import annotations
@@ -34,27 +31,47 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from libs.llm import call, first_line, strip_label
-from libs.persona import (MOSHI_KNOWLEDGE, MOSHI_PERSONA, SPOKEN_STYLE, render_fillers,
-                          sample_persona)
+from libs.persona import (MOSHI_KNOWLEDGE, MOSHI_NAME_ROLE, MOSHI_PERSONA, SPOKEN_STYLE, USER_GOALS,
+                          render_fillers, render_persona, render_scenario)
 from libs.wiki import read_articles
 from s02_dialogue import (BACKCHANNEL_ROLE, BODY_ROLE, CLARIFY_RULE, CODE_COMMIT, CODE_DIRTY,
-                          LEAD_ROLE, NEED_ROLE, OPENINGS, REF_ROLE, build_script, parse_need,
-                          parse_need_kind, parse_ref, plain_script, render_history, render_lines,
-                          render_script, turn_lines)
+                          LEAD_ROLE, NEED_ROLE, OPENINGS, REF_ROLE, USER_ROLE, build_script,
+                          parse_need, parse_need_kind, parse_ref, pick_passage, plain_script,
+                          render_history, render_lines, render_script, turn_lines)
 
 _print_lock = threading.Lock()
 
 # 話し始めのパターンは「質問」に固定する（constants/openings.json）。モシの応じ方もそこから取る
 OPENING = "質問"
-USER_GOAL = "1 ターンの質問"   # s02 の user_goals.json の目的ではない（記録用の名前）
 
 
-def generate(item: dict, article: str, rng: random.Random, client, model, args) -> dict:
-    q = " ".join(str(item["question"]).split())
-    if not q:
-        raise RuntimeError("質問が空")
-    hist: list[tuple[str, str]] = [("user", q)]
-    turn: dict = {"user": q}
+def generate(sc: dict, article: str, client, model, args) -> dict:
+    goal = sc["user_goal"]
+    goal_def = USER_GOALS[goal]
+
+    # ---- 01 ユーザの質問：s02 の 1 往復目と同じ入力で、最初の発話の形を「質問」にする -------------
+    user_sys = USER_ROLE.format(moshi=MOSHI_NAME_ROLE, end_condition=goal_def["end_condition"],
+                                spoken_style=SPOKEN_STYLE)
+    user_head = f"人物: {render_persona(sc['persona'])}\nユーザの目的: {goal}\n"
+    if goal_def.get("user_rule"):
+        user_head += f"この目的での話し方: {goal_def['user_rule']}\n"
+    user_head += f"シナリオ:\n{render_scenario(sc['scenario'])}\n"
+    passage = ""
+    if goal_def.get("passage"):   # 読解：記事の一節を読み上げて質問する（s02 と同じ）
+        passage = pick_passage(article, sc["wiki_id"])
+        if not passage:
+            raise RuntimeError("読み上げる一節を記事から作れない")
+        user_head += f"読み上げる文章: {passage}\n"
+    form = f"最初の発話の形: {OPENING}（{OPENINGS[OPENING]['user']}）\n"
+    u = first_line(call(client, model, user_sys,
+                        f"{user_head}{form}ここまでの会話:\n{render_history([])}\n人:", args.effort_user))
+    u = strip_label(u, "人", "ユーザ", "人間").rstrip()
+    if u.endswith("EOC"):
+        u = u[:-3].rstrip("　 ")
+    if not u:
+        raise RuntimeError("ユーザの質問が空")
+    hist: list[tuple[str, str]] = [("user", u)]
+    turn: dict = {"user": u}
 
     # ---- 02 検索の要否 ------------------------------------------------------------------
     if args.need == "always":
@@ -71,7 +88,7 @@ def generate(item: dict, article: str, rng: random.Random, client, model, args) 
     if not turn.get("reply_rule") and OPENINGS[OPENING].get("moshi"):
         turn["reply_rule"] = OPENINGS[OPENING]["moshi"]
 
-    lead = ref = hint = ""
+    lead = ref = ""
     basis: list[str] = []
     if turn["need"]:
         # ---- 02-1 lead -------------------------------------------------------------------
@@ -80,14 +97,10 @@ def generate(item: dict, article: str, rng: random.Random, client, model, args) 
         lead = strip_label(first_line(call(client, model, lead_sys,
                                            f"ここまでの会話:\n{render_history(hist)}\n前置き:",
                                            args.effort_lead)), "前置き", "モシ")
-        # ---- 02-2 参照チャンク：記事があれば渡す。--answer_hint ならデータセットの正解も渡す ------
-        ref_head = (f"記事タイトル: {item.get('title') or 'なし'}\n"
-                    f"記事: {article or 'なし（記事は渡されていない。知識と推論で書く）'}\n")
-        if args.answer_hint and item.get("answers"):
-            hint = ("データセットの正解（参照チャンクはこれと矛盾しないように書く）: "
-                    + "、".join(map(str, item["answers"])) + "\n")
+        # ---- 02-2 参照チャンク：記事と会話（lead は見せない）。s02 と同じ ---------------------------
         ref, basis = parse_ref(call(client, model, REF_ROLE,
-                                    f"{ref_head}{hint}会話:\n{render_history(hist)}\n参照チャンク:",
+                                    f"記事タイトル: {sc['title']}\n記事: {article}\n"
+                                    f"会話:\n{render_history(hist)}\n参照チャンク:",
                                     args.effort_ref))
         if not lead or not ref:
             raise RuntimeError("lead か参照チャンクが空")
@@ -123,7 +136,7 @@ def generate(item: dict, article: str, rng: random.Random, client, model, args) 
                            "n_backchannel": sum(1 for x in script if x["role"] == "backchannel"),
                            "rejected_lines": rejected, "dropped": dropped}
 
-    record = [f"Human: {q}"]
+    record = [f"Human: {u}"]
     if turn["need"]:
         record += ["(augmented)", f"moshi (lead): {lead}", f"Reference: {ref}", f"moshi (body): {body}"]
     else:
@@ -131,18 +144,16 @@ def generate(item: dict, article: str, rng: random.Random, client, model, args) 
 
     return {
         "single_turn": True,
-        "qa_id": item.get("id", ""),
-        "answers": item.get("answers", []),
-        "wiki_id": item.get("wiki_id", ""),
-        "title": item.get("title", ""),
-        "url": item.get("url"),
-        "source": item.get("source", ""),
-        "topic": item.get("title") or q,       # s03 が struct.json に写す
-        "persona": sample_persona(rng),        # s03 が性別を struct.json の user_gender に写し、s04 が声を選ぶ
-        "user_goal": USER_GOAL,
+        "wiki_id": sc["wiki_id"],
+        "title": sc["title"],
+        "url": sc.get("url"),
+        "source": sc.get("source", ""),
+        "topic": sc["title"],                 # s03 が struct.json に写す
+        "persona": sc["persona"],             # s03 が性別を struct.json の user_gender に写し、s04 が声を選ぶ
+        "user_goal": goal,
         "opening": OPENING,
-        "scenario": {},
-        "passage": "",
+        "scenario": sc["scenario"],
+        "passage": passage,
         "article_chars": len(article),
         "chunks": [ref] if turn["need"] else [],
         "turns": [turn],
@@ -154,7 +165,6 @@ def generate(item: dict, article: str, rng: random.Random, client, model, args) 
         "n_clarify": int(bool(turn.get("clarify"))),
         "ended_by_eoc": False,
         "need_mode": args.need,
-        "answer_hint": bool(hint),
         "model": model,
         "code_commit": CODE_COMMIT,
         "code_dirty": CODE_DIRTY,
@@ -175,26 +185,35 @@ def run(args, client) -> dict:
     rej = out / "rejected"
     with Path(args.input_file).open(encoding="utf-8") as f:
         rows = [json.loads(l) for l in f if l.strip()]
+    if args.goals:   # 使う目的を絞る（既定はシナリオのすべての目的）
+        keep = {g.strip() for g in args.goals.split(",") if g.strip()}
+        unknown = keep - set(USER_GOALS)
+        if unknown:
+            raise SystemExit(f"constants/user_goals.json に無い目的: {sorted(unknown)}")
+        rows = [r for r in rows if r["user_goal"] in keep]
     random.Random(args.seed).shuffle(rows)
     rows = rows[: args.num_samples]
-    targets = [(i, r) for i, r in enumerate(rows) if i % args.nshard == args.shard]
+    # シャード分割。添字 i は分割前のものを保つ（stem が i から決まるため）
+    targets = [(i, sc) for i, sc in enumerate(rows) if i % args.nshard == args.shard]
     print(f"  シャード {args.shard}/{args.nshard}: 担当 {len(targets)} 件 / 全 {len(rows)} 件", flush=True)
-    articles: dict = {}
-    if args.wiki_dir:
-        ids = {r["wiki_id"] for _, r in targets if r.get("wiki_id")}
-        articles = read_articles(args.wiki_dir, ids, args.article_chars) if ids else {}
-        print(f"  記事 {len(articles)} 件を読んだ", flush=True)
+    articles = read_articles(args.wiki_dir, {sc["wiki_id"] for _, sc in targets},
+                             max([sc.get("article_chars", args.article_chars) for _, sc in targets],
+                                 default=args.article_chars))
+    print(f"  記事 {len(articles)} 件を読んだ", flush=True)
 
-    def work(i: int, item: dict):
+    def work(i: int, sc: dict):
+        # s02 と同じシナリオから作っても名前が重ならないように、_single_ を付ける
         stem = f"{Path(args.input_file).stem}_single_{i:06d}"
         pj, pt = out / f"{stem}.json", out / f"{stem}.txt"
         if args.resume and (pj.exists() or (rej / f"{stem}.json").exists()):
             return stem, "skip"
-        article = articles.get(item.get("wiki_id"), "")[: args.article_chars]
+        if sc["wiki_id"] not in articles:
+            return stem, "FAIL 記事が見つからない"
+        # 記事は s01 がシナリオを作ったときと同じ長さに切る
+        article = articles[sc["wiki_id"]][: sc.get("article_chars", args.article_chars)]
         for attempt in range(3):
             try:
-                # ペルソナ（声の性別）は i から決める（再開しても同じになる）
-                conv = generate(item, article, random.Random(args.seed * 1000 + i), client, args.model, args)
+                conv = generate(sc, article, client, args.model, args)
                 conv["stem"] = stem
                 pj.write_text(json.dumps(conv, ensure_ascii=False, indent=2), encoding="utf-8")
                 pt.write_text("\n".join(conv["record"]) + "\n", encoding="utf-8")
@@ -206,7 +225,7 @@ def run(args, client) -> dict:
 
     n = {"ok": 0, "skip": 0, "FAIL": 0}
     with ThreadPoolExecutor(max_workers=args.workers) as ex:
-        futs = [ex.submit(work, i, r) for i, r in targets]
+        futs = [ex.submit(work, i, sc) for i, sc in targets]
         for fu in as_completed(futs):
             stem, msg = fu.result()
             n[msg.split()[0]] += 1
@@ -218,23 +237,26 @@ def run(args, client) -> dict:
 
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--input_file", required=True, help="質問の jsonl（1 行 1 問。書き方は冒頭の説明）")
+    p.add_argument("--input_file", required=True, help="s01 の出力（シナリオの jsonl）")
+    p.add_argument("--wiki_dir", required=True, help="ja_wiki の *.jsonl.gz を置いたディレクトリ（01・02-2 用）")
+    p.add_argument("--article_chars", type=int, default=6000,
+                   help="シナリオに article_chars が無いときに使う記事の長さ")
     p.add_argument("--output_dir", required=True)
-    p.add_argument("--wiki_dir", default="", help="質問に wiki_id があるとき、記事を 02-2 に渡す（任意）")
-    p.add_argument("--article_chars", type=int, default=6000, help="02-2 に渡す記事の長さ")
     p.add_argument("--need", choices=("always", "judge"), default="always",
                    help="always: すべて検索する（論文の single-turn subset と同じ）／ judge: 02 の判定に従う")
-    p.add_argument("--answer_hint", action="store_true",
-                   help="質問に answers があれば、データセットの正解として 02-2 に渡す")
+    p.add_argument("--goals", default="",
+                   help="使うユーザの目的をコンマで並べる（例: 目的達成,好奇心,確認）。空ならすべて")
     p.add_argument("--no_backchannel", dest="backchannel", action="store_false",
                    help="04 の相づちを書き足さない")
-    p.add_argument("--shard", type=int, default=0)
-    p.add_argument("--nshard", type=int, default=1)
+    p.add_argument("--shard", type=int, default=0, help="担当するシャード番号（0 起算）")
+    p.add_argument("--nshard", type=int, default=1,
+                   help="シャード総数。i %% nshard == shard の会話だけを生成する")
     p.add_argument("--num_samples", type=int, default=20)
     p.add_argument("--model", default="llm-jp-4-32b-a3b-thinking")
     p.add_argument("--llm_base_url", default="http://localhost:8000/v1")
     p.add_argument("--api_key", default="")
     p.add_argument("--workers", type=int, default=8)
+    p.add_argument("--effort_user", default="high")
     p.add_argument("--effort_need", default="low")
     p.add_argument("--effort_lead", default="low")
     p.add_argument("--effort_ref", default="low")
