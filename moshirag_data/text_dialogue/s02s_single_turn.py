@@ -9,6 +9,16 @@ MoshiRAG 論文（arXiv:2604.12928）の single-turn subset に合わせた工�
     01 ユーザの質問 → 02 検索の要否（--need judge のときだけ）→ 02-1 lead → 02-2 参照チャンク → 03 body → 04 相づち
 プロンプトも出力の形（<stem>.json と <stem>.txt）も s02 と同じなので、s03 以降はそのまま使える。
 
+<ret> の無い会話（--no_ret_ratio、既定 0.3）:
+    その割合の会話は、話し始めのパターンを、constants/openings.json で search が false のもの（挨拶だけ・前置き・
+    雑談など）から重みで選び、s02 の 1 往復目と同じく検索せずに、そのパターンの応じ方でモシが応答する
+    01 ユーザの発話 → 03 応答 → 04 相づち
+    どの会話を <ret> の無い会話にするかは、seed と会話の番号で決まる（再開しても同じ）。
+
+ユーザの目的（--goals・--exclude_goals）:
+    既定では読解を使わない。1 ターンでは、ユーザの発話が「今から読むから聞いてて」のような予告で終わりやすい
+    （2026-11-28 の試作 19 件で 2 件）。
+
 検索の要否（--need）:
     always  すべて検索する（既定。論文の single-turn subset は、どの会話にも参照がある）
     judge   s02 と同じ 02 の判定に従う（不要なら参照なしで応答する。比較用）
@@ -43,13 +53,24 @@ _print_lock = threading.Lock()
 
 # 話し始めのパターンは「質問」に固定する（constants/openings.json）。モシの応じ方もそこから取る
 OPENING = "質問"
+# <ret> の無い会話の話し始めのパターン：search が false のもの（s02 では 1 往復目に検索しない）
+NORET_OPENINGS = [k for k, v in OPENINGS.items() if not v.get("search", False)]
 
 
-def generate(sc: dict, article: str, client, model, args) -> dict:
+def pick_mode(i: int, seed: int, no_ret_ratio: float) -> tuple[bool, str]:
+    """会話の番号 i から、<ret> の無い会話にするかと、話し始めのパターンを決める（再開しても同じ）。"""
+    rng = random.Random(f"single-{seed}-{i}")
+    if rng.random() < no_ret_ratio:
+        return True, rng.choices(NORET_OPENINGS, weights=[OPENINGS[k]["weight"] for k in NORET_OPENINGS])[0]
+    return False, OPENING
+
+
+def generate(sc: dict, article: str, client, model, args, no_ret: bool = False,
+             opening: str = OPENING) -> dict:
     goal = sc["user_goal"]
     goal_def = USER_GOALS[goal]
 
-    # ---- 01 ユーザの質問：s02 の 1 往復目と同じ入力で、最初の発話の形を「質問」にする -------------
+    # ---- 01 ユーザの発話：s02 の 1 往復目と同じ入力で、最初の発話の形を opening にする -------------
     user_sys = USER_ROLE.format(moshi=MOSHI_NAME_ROLE, end_condition=goal_def["end_condition"],
                                 spoken_style=SPOKEN_STYLE)
     user_head = f"人物: {render_persona(sc['persona'])}\nユーザの目的: {goal}\n"
@@ -57,24 +78,26 @@ def generate(sc: dict, article: str, client, model, args) -> dict:
         user_head += f"この目的での話し方: {goal_def['user_rule']}\n"
     user_head += f"シナリオ:\n{render_scenario(sc['scenario'])}\n"
     passage = ""
-    if goal_def.get("passage"):   # 読解：記事の一節を読み上げて質問する（s02 と同じ）
+    if goal_def.get("passage") and not no_ret:   # 読解：記事の一節を読み上げて質問する（s02 と同じ）
         passage = pick_passage(article, sc["wiki_id"])
         if not passage:
             raise RuntimeError("読み上げる一節を記事から作れない")
         user_head += f"読み上げる文章: {passage}\n"
-    form = f"最初の発話の形: {OPENING}（{OPENINGS[OPENING]['user']}）\n"
+    form = f"最初の発話の形: {opening}（{OPENINGS[opening]['user']}）\n"
     u = first_line(call(client, model, user_sys,
                         f"{user_head}{form}ここまでの会話:\n{render_history([])}\n人:", args.effort_user))
     u = strip_label(u, "人", "ユーザ", "人間").rstrip()
     if u.endswith("EOC"):
         u = u[:-3].rstrip("　 ")
     if not u:
-        raise RuntimeError("ユーザの質問が空")
+        raise RuntimeError("ユーザの発話が空")
     hist: list[tuple[str, str]] = [("user", u)]
     turn: dict = {"user": u}
 
     # ---- 02 検索の要否 ------------------------------------------------------------------
-    if args.need == "always":
+    if no_ret:   # s02 の 1 往復目で search が false のパターンと同じく、検索せずにパターンの応じ方で応答する
+        turn.update(need=False, need_raw=f"（1 ターン・{opening}：検索しない）")
+    elif args.need == "always":
         turn.update(need=True, need_raw="（1 ターンの質問：常に検索する）", need_kind="")
     else:
         need_raw = call(client, model, NEED_ROLE.format(knowledge=MOSHI_KNOWLEDGE),
@@ -85,8 +108,8 @@ def generate(sc: dict, article: str, client, model, args) -> dict:
             turn["need_kind"] = parse_need_kind(need_raw)
         if verdict == "聞き返し":
             turn.update(clarify=True, reply_rule=CLARIFY_RULE)
-    if not turn.get("reply_rule") and OPENINGS[OPENING].get("moshi"):
-        turn["reply_rule"] = OPENINGS[OPENING]["moshi"]
+    if not turn.get("reply_rule") and OPENINGS[opening].get("moshi"):
+        turn["reply_rule"] = OPENINGS[opening]["moshi"]
 
     lead = ref = ""
     basis: list[str] = []
@@ -151,7 +174,8 @@ def generate(sc: dict, article: str, client, model, args) -> dict:
         "topic": sc["title"],                 # s03 が struct.json に写す
         "persona": sc["persona"],             # s03 が性別を struct.json の user_gender に写し、s04 が声を選ぶ
         "user_goal": goal,
-        "opening": OPENING,
+        "opening": opening,
+        "no_ret": no_ret,
         "scenario": sc["scenario"],
         "passage": passage,
         "article_chars": len(article),
@@ -185,12 +209,13 @@ def run(args, client) -> dict:
     rej = out / "rejected"
     with Path(args.input_file).open(encoding="utf-8") as f:
         rows = [json.loads(l) for l in f if l.strip()]
-    if args.goals:   # 使う目的を絞る（既定はシナリオのすべての目的）
-        keep = {g.strip() for g in args.goals.split(",") if g.strip()}
-        unknown = keep - set(USER_GOALS)
-        if unknown:
-            raise SystemExit(f"constants/user_goals.json に無い目的: {sorted(unknown)}")
-        rows = [r for r in rows if r["user_goal"] in keep]
+    # 使う目的を絞る（--goals が空ならすべて）。そこから --exclude_goals を除く（既定は読解）
+    keep = {g.strip() for g in args.goals.split(",") if g.strip()} or set(USER_GOALS)
+    drop = {g.strip() for g in args.exclude_goals.split(",") if g.strip()}
+    unknown = (keep | drop) - set(USER_GOALS)
+    if unknown:
+        raise SystemExit(f"constants/user_goals.json に無い目的: {sorted(unknown)}")
+    rows = [r for r in rows if r["user_goal"] in keep - drop]
     random.Random(args.seed).shuffle(rows)
     rows = rows[: args.num_samples]
     # シャード分割。添字 i は分割前のものを保つ（stem が i から決まるため）
@@ -213,11 +238,12 @@ def run(args, client) -> dict:
         article = articles[sc["wiki_id"]][: sc.get("article_chars", args.article_chars)]
         for attempt in range(3):
             try:
-                conv = generate(sc, article, client, args.model, args)
+                no_ret, opening = pick_mode(i, args.seed, args.no_ret_ratio)
+                conv = generate(sc, article, client, args.model, args, no_ret, opening)
                 conv["stem"] = stem
                 pj.write_text(json.dumps(conv, ensure_ascii=False, indent=2), encoding="utf-8")
                 pt.write_text("\n".join(conv["record"]) + "\n", encoding="utf-8")
-                return stem, f"ok aug={conv['n_augmented']} bc={conv['n_backchannel']}"
+                return stem, f"ok aug={conv['n_augmented']} opening={conv['opening']} bc={conv['n_backchannel']}"
             except Exception as e:  # noqa: BLE001
                 if attempt == 2:
                     return stem, f"FAIL {e}"
@@ -246,6 +272,10 @@ def build_parser():
                    help="always: すべて検索する（論文の single-turn subset と同じ）／ judge: 02 の判定に従う")
     p.add_argument("--goals", default="",
                    help="使うユーザの目的をコンマで並べる（例: 目的達成,好奇心,確認）。空ならすべて")
+    p.add_argument("--exclude_goals", default="読解",
+                   help="使わないユーザの目的をコンマで並べる。既定は読解（1 ターンでは読み上げの予告で終わりやすい）")
+    p.add_argument("--no_ret_ratio", type=float, default=0.3,
+                   help="<ret> の無い会話の割合。search が false の話し始めのパターンで、検索せずに応答する")
     p.add_argument("--no_backchannel", dest="backchannel", action="store_false",
                    help="04 の相づちを書き足さない")
     p.add_argument("--shard", type=int, default=0, help="担当するシャード番号（0 起算）")
