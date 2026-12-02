@@ -14,6 +14,10 @@ MoshiRAG 論文（arXiv:2604.12928）の single-turn subset に合わせた工�
     雑談など）から重みで選び、s02 の 1 往復目と同じく検索せずに、そのパターンの応じ方でモシが応答する
     01 ユーザの発話 → 03 応答 → 04 相づち
     どの会話を <ret> の無い会話にするかは、seed と会話の番号で決まる（再開しても同じ）。
+    01 には記事の話題と知識を渡さない。渡すのは人物と、記事の題を含まない状況だけで、目的・関心・記事は渡さない。
+    冒頭の発話は --noret_max_chars 字（既定 30）以内とし、超えたときと記事の題が入ったときは作り直す
+    （2026-12-02 の試作で、話題の入った発話「さっきの話なんだけど、〇〇さんの経歴をまとめた紹介文を書いてくれるかな。」
+    が、<ret> を出すべき会話と区別しにくく、長すぎたため）。
 
 ユーザの目的（--goals・--exclude_goals）:
     既定では読解を使わない。1 ターンでは、ユーザの発話が「今から読むから聞いてて」のような予告で終わりやすい
@@ -36,6 +40,7 @@ import argparse
 import json
 import os
 import random
+import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -55,6 +60,15 @@ _print_lock = threading.Lock()
 OPENING = "質問"
 # <ret> の無い会話の話し始めのパターン：search が false のもの（s02 では 1 往復目に検索しない）
 NORET_OPENINGS = [k for k, v in OPENINGS.items() if not v.get("search", False)]
+# <ret> の無い会話の 01 に渡す終了条件（目的の終了条件は話題に触れるものがあるので使わない）
+NORET_END = "話したいことを話し終えたら終える"
+
+
+def mentions_title(text: str, title: str) -> bool:
+    """text に記事の題（括弧の補足を除き、中黒と空白を無視する）が入っているか。"""
+    base = re.sub(r"\s*[（(].*$", "", title or "").strip()
+    flat = re.sub(r"[\s・]", "", text)
+    return any(len(c) >= 2 and c in flat for c in {base, re.sub(r"[\s・]", "", base)})
 
 
 def pick_mode(i: int, seed: int, no_ret_ratio: float) -> tuple[bool, str]:
@@ -70,20 +84,33 @@ def generate(sc: dict, article: str, client, model, args, no_ret: bool = False,
     goal = sc["user_goal"]
     goal_def = USER_GOALS[goal]
 
-    # ---- 01 ユーザの発話：s02 の 1 往復目と同じ入力で、最初の発話の形を opening にする -------------
-    user_sys = USER_ROLE.format(moshi=MOSHI_NAME_ROLE, end_condition=goal_def["end_condition"],
-                                spoken_style=SPOKEN_STYLE)
-    user_head = f"人物: {render_persona(sc['persona'])}\nユーザの目的: {goal}\n"
-    if goal_def.get("user_rule"):
-        user_head += f"この目的での話し方: {goal_def['user_rule']}\n"
-    user_head += f"シナリオ:\n{render_scenario(sc['scenario'])}\n"
-    passage = ""
-    if goal_def.get("passage") and not no_ret:   # 読解：記事の一節を読み上げて質問する（s02 と同じ）
-        passage = pick_passage(article, sc["wiki_id"])
-        if not passage:
-            raise RuntimeError("読み上げる一節を記事から作れない")
-        user_head += f"読み上げる文章: {passage}\n"
-    form = f"最初の発話の形: {opening}（{OPENINGS[opening]['user']}）\n"
+    # ---- 01 ユーザの発話 ---------------------------------------------------------------
+    passage, situation = "", ""
+    if no_ret:
+        # 記事の話題と知識を渡さない。人物と、記事の題を含まない状況だけを渡し、長さの上限を指定する
+        user_sys = USER_ROLE.format(moshi=MOSHI_NAME_ROLE, end_condition=NORET_END, spoken_style=SPOKEN_STYLE)
+        user_head = f"人物: {render_persona(sc['persona'])}\n"
+        situation = str(sc.get("scenario", {}).get("状況", ""))
+        if situation and not mentions_title(situation, sc["title"]):
+            user_head += f"状況: {situation}\n"
+        else:
+            situation = ""
+        form = (f"最初の発話の形: {opening}（{OPENINGS[opening]['user']}）\n"
+                f"この発話の決まり: {args.noret_max_chars} 字以内。人物・作品・場所・出来事などの具体的な話題や知識は言わない\n")
+    else:
+        # s02 の 1 往復目と同じ入力で、最初の発話の形を opening にする
+        user_sys = USER_ROLE.format(moshi=MOSHI_NAME_ROLE, end_condition=goal_def["end_condition"],
+                                    spoken_style=SPOKEN_STYLE)
+        user_head = f"人物: {render_persona(sc['persona'])}\nユーザの目的: {goal}\n"
+        if goal_def.get("user_rule"):
+            user_head += f"この目的での話し方: {goal_def['user_rule']}\n"
+        user_head += f"シナリオ:\n{render_scenario(sc['scenario'])}\n"
+        if goal_def.get("passage"):   # 読解：記事の一節を読み上げて質問する（s02 と同じ）
+            passage = pick_passage(article, sc["wiki_id"])
+            if not passage:
+                raise RuntimeError("読み上げる一節を記事から作れない")
+            user_head += f"読み上げる文章: {passage}\n"
+        form = f"最初の発話の形: {opening}（{OPENINGS[opening]['user']}）\n"
     u = first_line(call(client, model, user_sys,
                         f"{user_head}{form}ここまでの会話:\n{render_history([])}\n人:", args.effort_user))
     u = strip_label(u, "人", "ユーザ", "人間").rstrip()
@@ -91,6 +118,12 @@ def generate(sc: dict, article: str, client, model, args, no_ret: bool = False,
         u = u[:-3].rstrip("　 ")
     if not u:
         raise RuntimeError("ユーザの発話が空")
+    if no_ret:   # 決まりに合わなければ、この会話を作り直す（work が 3 回まで試す）
+        n_chars = len(re.sub(r"\s", "", u))
+        if n_chars > args.noret_max_chars:
+            raise RuntimeError(f"冒頭の発話が長い（{n_chars} 字）")
+        if mentions_title(u, sc["title"]):
+            raise RuntimeError("冒頭の発話に記事の題が入った")
     hist: list[tuple[str, str]] = [("user", u)]
     turn: dict = {"user": u}
 
@@ -176,6 +209,7 @@ def generate(sc: dict, article: str, client, model, args, no_ret: bool = False,
         "user_goal": goal,
         "opening": opening,
         "no_ret": no_ret,
+        "noret_situation": situation,         # <ret> の無い会話の 01 に渡した状況（渡さなければ空）
         "scenario": sc["scenario"],
         "passage": passage,
         "article_chars": len(article),
@@ -276,6 +310,8 @@ def build_parser():
                    help="使わないユーザの目的をコンマで並べる。既定は読解（1 ターンでは読み上げの予告で終わりやすい）")
     p.add_argument("--no_ret_ratio", type=float, default=0.3,
                    help="<ret> の無い会話の割合。search が false の話し始めのパターンで、検索せずに応答する")
+    p.add_argument("--noret_max_chars", type=int, default=30,
+                   help="<ret> の無い会話の冒頭の発話の長さの上限（空白を除く字数）。超えたら作り直す")
     p.add_argument("--no_backchannel", dest="backchannel", action="store_false",
                    help="04 の相づちを書き足さない")
     p.add_argument("--shard", type=int, default=0, help="担当するシャード番号（0 起算）")
